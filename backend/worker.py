@@ -2,7 +2,8 @@
 Queue persists until job reaches review or failure. Each pass commits one episode.
 """
 import time,os
-from app import conn,sql,run,worker,DB
+from app import worker
+from db import conn,sql,run,DB,ready,error_code
 if not DB:raise RuntimeError('Worker requires PostgreSQL')
 def tick():
  for row in run('SELECT job FROM queue ORDER BY created LIMIT 100',fetch=True):
@@ -21,6 +22,7 @@ def tick():
 if __name__=='__main__':
  while True:
   try:
+   ready()
    if not tick():time.sleep(2)
   except Exception as e:
-   print('worker error',type(e).__name__,flush=True);time.sleep(5)
+   print('worker error',error_code(e),flush=True);time.sleep(5)

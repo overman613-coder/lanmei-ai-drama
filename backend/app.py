@@ -9,25 +9,7 @@ from fastapi.responses import HTMLResponse,StreamingResponse
 from pydantic import BaseModel,Field
 from docx import Document
 ROOT=Path(__file__).parent
-DB=os.getenv('DATABASE_URL','')
-if os.getenv('RAILWAY_ENVIRONMENT') and not DB:raise RuntimeError('DATABASE_URL required')
-@contextmanager
-def conn():
- if DB:
-  import psycopg
-  from psycopg.rows import dict_row
-  c=psycopg.connect(DB,row_factory=dict_row)
- else:
-  c=sqlite3.connect(os.getenv('SQLITE_PATH',str(ROOT/'lanmei.db')),timeout=30);c.row_factory=sqlite3.Row
- try: yield c; c.commit()
- except: c.rollback();raise
- finally:c.close()
-def sql(c,q,args=()):return c.execute(q.replace('?','%s') if DB else q,args)
-def run(q,args=(),fetch=False):
- with conn() as c:
-  r=sql(c,q,args);return [dict(x) for x in r.fetchall()] if fetch else r.rowcount
-for ddl in ['CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,title TEXT NOT NULL,status TEXT NOT NULL,outline TEXT,episodes TEXT NOT NULL,report TEXT,error TEXT,created DOUBLE PRECISION NOT NULL)','CREATE TABLE IF NOT EXISTS market(id TEXT PRIMARY KEY,data TEXT NOT NULL,observed DOUBLE PRECISION NOT NULL)','CREATE TABLE IF NOT EXISTS logs(id TEXT PRIMARY KEY,job TEXT,agent TEXT,detail TEXT,created DOUBLE PRECISION)']:
- run(ddl)
+from db import DB, conn, sql, run, ready, error_code
 
 app=FastAPI(title='蓝媒智创 Cloud',docs_url=None,redoc_url=None,openapi_url=None)
 app.add_middleware(CORSMiddleware,allow_origins=[os.getenv('FRONTEND_ORIGIN','http://localhost:3000')],allow_methods=['GET','POST'],allow_headers=['Authorization','Content-Type'])
@@ -46,20 +28,29 @@ async def protect(request,call_next):
  from fastapi.responses import JSONResponse
  if request.url.path.startswith('/api/') and request.method!='OPTIONS':
   try:
+   await run_in_threadpool(ready)
    u=await run_in_threadpool(identity,request);request.state.user=u
    if request.method=='POST' and u['role']=='viewer':raise HTTPException(403,'只读账号')
    if request.method=='POST' and (request.url.path.endswith('/approve') or request.url.path.endswith('/resume')) and u['role']!='admin':raise HTTPException(403,'需要管理员')
   except HTTPException as e:return JSONResponse({'detail':e.detail},status_code=e.status_code)
+  except Exception as e:return JSONResponse({'detail':'数据库未就绪','code':error_code(e)},status_code=503)
  return await call_next(request)
 @app.get('/healthz')
 def healthz():
- run('SELECT 1',fetch=True);return {'ok':True}
+ return {'ok':True, 'version':'1.0.1'}
+@app.get('/readyz')
+def readyz():
+ from fastapi.responses import JSONResponse
+ try:
+  ready();return {'ok':True}
+ except Exception as e:
+  import logging
+  logging.getLogger('lanmei.db').warning('Readiness: %s',error_code(e))
+  return JSONResponse({'ok':False,'code':error_code(e)},status_code=503)
 @app.get('/config')
 def config():return {'url':os.getenv('SUPABASE_URL',''),'key':os.getenv('SUPABASE_ANON_KEY','')}
 @app.get('/api/me')
 def me(request:Request):return request.state.user
-run('CREATE TABLE IF NOT EXISTS team_members(user_id TEXT PRIMARY KEY,role TEXT NOT NULL CHECK(role IN (\'admin\',\'editor\',\'viewer\')))')
-run('CREATE TABLE IF NOT EXISTS queue(job TEXT PRIMARY KEY, created DOUBLE PRECISION NOT NULL)')
 
 def log(j,a,d):run('INSERT INTO logs VALUES(?,?,?,?,?)',(str(uuid.uuid4()),j,a,d,time.time()))
 def model(j,agent,prompt,review=False):
@@ -73,8 +64,6 @@ def model(j,agent,prompt,review=False):
 RULE=(ROOT/'skill-auto.txt').read_text(encoding='utf-8')
 import hashlib
 SKILL_HASH=hashlib.sha256(RULE.encode()).hexdigest()
-for ddl in ['CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY, job TEXT, episode INTEGER, draft TEXT, review TEXT, created DOUBLE PRECISION)', 'CREATE TABLE IF NOT EXISTS job_skills(job TEXT PRIMARY KEY, hash TEXT NOT NULL, rules TEXT NOT NULL)']:
- run(ddl)
 def evaluate(j,context,draft):
  result={}
  for kind,weights in [('a',[20,25,20,20,15]),('b',[20,15,15,15,15,20])]:
@@ -105,7 +94,7 @@ def worker(j):
   if len(eps)<40:return
   report=evaluate(j,'Review entire season for continuity and payoff.',eps)
   run('UPDATE jobs SET report=?,status=? WHERE id=?',(json.dumps(report),'final_review',j))
- except Exception as e:run('UPDATE jobs SET status=?,error=? WHERE id=?',('failed',str(e)[:500],j))
+ except Exception as e:run('UPDATE jobs SET status=?,error=? WHERE id=?',('failed',str(e)[:500] if isinstance(e,(ValueError,RuntimeError)) else type(e).__name__,j))
 def enqueue(c,j):
  sql(c,'INSERT INTO queue(job,created) VALUES(?,?) ON CONFLICT(job) DO NOTHING',(j,time.time()))
 
