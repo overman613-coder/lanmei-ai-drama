@@ -1,63 +1,78 @@
+"""Shared database configuration; never log credentials."""
+import os, sqlite3, time, logging
+from pathlib import Path
+from contextlib import contextmanager
+from threading import Lock
+log = logging.getLogger('lanmei.db')
+DB = bool(os.getenv('DB_HOST') or os.getenv('DATABASE_URL') or os.getenv('RAILWAY_ENVIRONMENT') or os.getenv('RAILWAY_ENVIRONMENT_NAME'))
+TABLES = ('jobs','market','logs','attempts','job_skills','team_members','queue')
+_lock = Lock()
+_ready = False
 
-import os
-import psycopg
+def parameters():
+    if os.getenv('DB_HOST'):
+        for key in ('DB_HOST','DB_USER','DB_PASSWORD'):
+            if not os.getenv(key): raise ValueError('Missing '+key)
+        port = int(os.getenv('DB_PORT','5432'))
+        if port != 5432: raise ValueError('Use session pooler port 5432')
+        return dict(host=os.environ['DB_HOST'].strip(), port=port, dbname=os.getenv('DB_NAME','postgres'), user=os.environ['DB_USER'].strip(), password=os.environ['DB_PASSWORD'], sslmode='require', connect_timeout=8)
+    from psycopg.conninfo import conninfo_to_dict
+    url = os.getenv('DATABASE_URL','').strip()
+    if not url: raise ValueError('Missing DATABASE_URL or DB_HOST')
+    p = conninfo_to_dict(url)
+    if not all(p.get(k) for k in ('host','user','password','dbname')): raise ValueError('Incomplete DATABASE_URL')
+    if p.get('port','5432') != '5432': raise ValueError('Use session pooler port 5432')
+    p.update(sslmode='require',connect_timeout=8)
+    return p
 
-print("===== LANMEI DATABASE DIAGNOSTIC =====", flush=True)
+def error_code(exc):
+    s = str(exc).lower()
+    if getattr(exc,'sqlstate',None)=='28P01' or 'password authentication failed' in s: return 'DB_AUTH_FAILED'
+    if 'tenant or user not found' in s: return 'DB_USER_INVALID'
+    if isinstance(exc, ValueError) or 'invalid connection option' in s: return 'DB_CONFIG_INVALID'
+    if getattr(exc,'sqlstate',None)=='42P01': return 'DB_SCHEMA_MISSING'
+    if 'timeout' in s or 'connection refused' in s or 'could not translate' in s: return 'DB_NETWORK_FAILED'
+    return 'DB_UNAVAILABLE'
 
-host = os.getenv("DB_HOST", "")
-port = os.getenv("DB_PORT", "5432")
-user = os.getenv("DB_USER", "")
-dbname = os.getenv("DB_NAME", "postgres")
-password = os.getenv("DB_PASSWORD", "")
-
-print("DB_HOST:", repr(host), flush=True)
-print("DB_PORT:", repr(port), flush=True)
-print("DB_USER:", repr(user), flush=True)
-print("DB_NAME:", repr(dbname), flush=True)
-
-print("PASSWORD_PRESENT:", bool(password), flush=True)
-print("PASSWORD_LENGTH:", len(password), flush=True)
-print("PASSWORD_HAS_OUTER_SPACE:",
-      password != password.strip(), flush=True)
-print("PASSWORD_HAS_NEWLINE:",
-      "\n" in password or "\r" in password, flush=True)
-print("PASSWORD_HAS_OUTER_QUOTES:",
-      password.startswith(("'", '"')) or
-      password.endswith(("'", '"')), flush=True)
-
-print("DATABASE_URL_PRESENT:",
-      bool(os.getenv("DATABASE_URL")), flush=True)
-
-print("STARTING CONNECTION TEST...", flush=True)
-
-try:
-    with psycopg.connect(
-        host=host.strip(),
-        port=int(port),
-        dbname=dbname.strip(),
-        user=user.strip(),
-        password=password,
-        sslmode="require",
-        connect_timeout=10
-    ) as conn:
-        result = conn.execute("SELECT 1").fetchone()
-        print("CONNECTION_SUCCESS:", result, flush=True)
-        print("DB_AUTH_OK", flush=True)
-
-except Exception as exc:
-    print("CONNECTION_FAILED", flush=True)
-    print("ERROR_TYPE:", type(exc).__name__, flush=True)
-    print("SQLSTATE:", getattr(exc, "sqlstate", None), flush=True)
-
-    message = str(exc).lower()
-
-    if "password authentication failed" in message:
-        print("REASON: PASSWORD_AUTH_FAILED", flush=True)
-    elif "tenant or user not found" in message:
-        print("REASON: TENANT_OR_USER_NOT_FOUND", flush=True)
+@contextmanager
+def conn():
+    if DB:
+        import psycopg
+        from psycopg.rows import dict_row
+        p = parameters()
+        for attempt in range(2):
+            try:
+                c = psycopg.connect(**p,row_factory=dict_row)
+                break
+            except psycopg.OperationalError as exc:
+                code = error_code(exc)
+                if attempt or code != 'DB_NETWORK_FAILED':
+                    log.error('Database connection: %s',code)
+                    raise
+                time.sleep(1)
     else:
-        print("REASON: OTHER_CONNECTION_ERROR", flush=True)
+        c=sqlite3.connect(os.getenv('SQLITE_PATH',str(Path(__file__).parent/'lanmei.db')),timeout=30)
+        c.row_factory=sqlite3.Row
+    try:
+        yield c
+        c.commit()
+    except Exception:
+        c.rollback(); raise
+    finally: c.close()
 
-    raise SystemExit(1)
+def sql(c,q,args=()): return c.execute(q.replace('?','%s') if DB else q,args)
+def run(q,args=(),fetch=False):
+    with conn() as c:
+        r=sql(c,q,args)
+        return [dict(x) for x in r.fetchall()] if fetch else r.rowcount
 
-print("===== DIAGNOSTIC COMPLETE =====", flush=True)
+def ready():
+    global _ready
+    with _lock:
+        with conn() as c:
+            if not DB and not _ready:
+                c.executescript((Path(__file__).parent/'sqlite_schema.sql').read_text())
+            for table in TABLES:
+                sql(c,'SELECT 1 FROM '+('public.' if DB else '')+table+' LIMIT 0')
+            sql(c,'SELECT 1')
+        _ready=True
